@@ -71,7 +71,6 @@ type AddressType struct {
 	PhoneRequired      bool
 	StreetName         string
 	Supplement         bool
-	WarnBackend        string
 }
 
 type AddressTypeOption struct {
