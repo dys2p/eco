@@ -181,8 +181,10 @@ func (b BTCPay) webhook(w http.ResponseWriter, r *http.Request) {
 
 	event, err := b.Store.ParseInvoiceWebhook(r)
 	if err != nil {
-		b.ErrWebhook(fmt.Errorf("getting event: %w", err))
-		return
+		if err != btcpay.ErrWebhookSig { // ignore signature errors, else a random POST requests causes a notification
+			b.ErrWebhook(fmt.Errorf("parsing webhook: %w", err))
+		}
+		return // but always cancel
 	}
 	purchaseID, paymentKey, _ := strings.Cut(event.InvoiceMetadata.OrderID, ":")
 
