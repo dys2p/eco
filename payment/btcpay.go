@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dys2p/eco/httputil"
@@ -40,7 +41,10 @@ type createdInvoice struct {
 	CheckoutLink string // clearnet link from btcpay.Invoice, more robust than recreating it from invoice id
 }
 
-var lastInvoice = make(map[string]createdInvoice) // key: purchase ID
+var (
+	lastInvoice     = make(map[string]createdInvoice) // key: purchase ID
+	lastInvoiceLock sync.Mutex
+)
 
 type BTCPay struct {
 	Store     btcpay.Store
@@ -107,7 +111,10 @@ func (b BTCPay) createInvoice(w http.ResponseWriter, r *http.Request) http.Handl
 	useOnion := r.PostFormValue("onion") != "" && b.Store.HostOnion != ""
 
 	// redirect to existing invoice if it is younger than 15 minutes
-	if last, ok := lastInvoice[purchaseID+":"+paymentKey]; ok && time.Now().Unix()-last.Time < 15*60 {
+	lastInvoiceLock.Lock()
+	last, ok := lastInvoice[purchaseID+":"+paymentKey]
+	lastInvoiceLock.Unlock()
+	if ok && time.Now().Unix()-last.Time < 15*60 {
 		redir := last.CheckoutLink
 		if useOnion {
 			redir, _ = url.JoinPath(b.Store.HostOnion, "i", last.ID) // assemble onion path on our own
@@ -140,11 +147,14 @@ func (b BTCPay) createInvoice(w http.ResponseWriter, r *http.Request) http.Handl
 		SameSite: http.SameSiteStrictMode,
 	})
 
+	now := time.Now().Unix()
+	lastInvoiceLock.Lock()
 	lastInvoice[purchaseID+":"+paymentKey] = createdInvoice{
 		ID:           invoice.ID,
-		Time:         time.Now().Unix(),
+		Time:         now,
 		CheckoutLink: invoice.CheckoutLink,
 	}
+	lastInvoiceLock.Unlock()
 
 	redir := invoice.CheckoutLink
 	if useOnion {
