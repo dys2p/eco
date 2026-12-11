@@ -3,10 +3,13 @@ package email
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"mime"
+	"mime/multipart"
 	"net/mail"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -47,10 +50,11 @@ func newMessageId(domain string) string {
 }
 
 type Email struct {
-	To      string
-	Cc      string
-	Subject string
-	Body    []byte
+	To          string
+	Cc          string
+	Subject     string
+	Body        []byte
+	Attachments []File
 }
 
 func (em Email) bytes(from string) (*bytes.Buffer, error) {
@@ -66,9 +70,8 @@ func (em Email) bytes(from string) (*bytes.Buffer, error) {
 		return nil, ErrInvalidAddress
 	}
 
-	msg := &bytes.Buffer{}
+	var msg = &bytes.Buffer{}
 	msg.WriteString("MIME-Version: 1.0" + "\r\n")
-	msg.WriteString("Content-Type: text/plain; charset=utf-8" + "\r\n")
 	msg.WriteString("Date: " + time.Now().Format("2 Jan 2006 15:04:05 -0700") + "\r\n")
 	msg.WriteString("Message-ID: " + newMessageId(fromDomain) + "\r\n") //
 	msg.WriteString("From: " + mime.QEncoding.Encode("utf-8", from) + "\r\n")
@@ -77,7 +80,45 @@ func (em Email) bytes(from string) (*bytes.Buffer, error) {
 	if em.Cc != "" {
 		msg.WriteString("Cc: " + mime.QEncoding.Encode("utf-8", em.Cc) + "\r\n")
 	}
-	msg.WriteString("\r\n")
-	msg.Write(em.Body)
+
+	if len(em.Attachments) == 0 {
+		msg.WriteString("Content-Type: text/plain; charset=utf-8" + "\r\n")
+		msg.WriteString("\r\n")
+		msg.Write(em.Body)
+	} else {
+		var multipartWriter = multipart.NewWriter(msg)
+		msg.WriteString("Content-Type: " + mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": multipartWriter.Boundary()}) + "\r\n")
+		msg.WriteString("\r\n")
+
+		part, err := multipartWriter.CreatePart(textproto.MIMEHeader{"Content-Type": []string{"text/plain; charset=utf-8"}})
+		if err != nil {
+			return nil, err
+		}
+		part.Write(em.Body)
+
+		for _, attachment := range em.Attachments {
+			var ctype = mime.TypeByExtension(attachment.Name)
+			if ctype == "" {
+				ctype = "application/octet-stream"
+			}
+			part, err := multipartWriter.CreatePart(textproto.MIMEHeader{
+				"Content-Type":              []string{ctype},
+				"Content-Disposition":       []string{mime.FormatMediaType("attachment", map[string]string{"filename": attachment.Name})}, // "Media types are the values in Content-Type and Content-Disposition headers"
+				"Content-Transfer-Encoding": []string{"base64"},
+			})
+			if err != nil {
+				return nil, err
+			}
+			enc := base64.NewEncoder(base64.StdEncoding, part)
+			enc.Write(attachment.Content)
+			enc.Close()
+		}
+		multipartWriter.Close()
+	}
 	return msg, nil
+}
+
+type File struct {
+	Name    string
+	Content []byte
 }
