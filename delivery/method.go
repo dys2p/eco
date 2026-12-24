@@ -91,8 +91,14 @@ type Method struct {
 }
 
 func (method *Method) AddressTypeOptions(selectedID string) (options []AddressTypeOption, selected AddressType) {
+	// if method is nil, then return generic address type
 	if method == nil {
-		return
+		t := AddressType{
+			Email:      true,
+			Phone:      true,
+			Supplement: true,
+		}
+		return []AddressTypeOption{{t, true}}, t
 	}
 	// return empty options slice if there is exactly one option
 	if len(method.AddressTypes) == 1 {
@@ -121,11 +127,10 @@ func (method *Method) FmtTrackingLink(id string) string {
 	if strings.HasPrefix(id, "https://") {
 		return id
 	}
-	if method.TrackingLink != nil {
-		return method.TrackingLink(id)
-	} else {
+	if method == nil || method.TrackingLink == nil {
 		return id
 	}
+	return method.TrackingLink(id)
 }
 
 type MethodOption struct {
