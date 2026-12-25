@@ -17,6 +17,7 @@ import (
 	"github.com/dys2p/eco/httputil"
 	"github.com/dys2p/eco/lang"
 	"github.com/dys2p/go-btcpay"
+	"golang.org/x/sync/singleflight"
 )
 
 func init() {
@@ -36,13 +37,13 @@ type btcpayTmplData struct {
 }
 
 type createdInvoice struct {
-	ID           string
-	Time         int64
-	CheckoutLink string // clearnet link from btcpay.Invoice, more robust than recreating it from invoice id
+	ID   string
+	Time int64
 }
 
 var (
-	lastInvoice     = make(map[string]createdInvoice) // key: purchase ID
+	invoiceCreation = new(singleflight.Group)
+	lastInvoice     = make(map[string]createdInvoice)
 	lastInvoiceLock sync.Mutex
 )
 
@@ -110,35 +111,6 @@ func (b BTCPay) createInvoice(w http.ResponseWriter, r *http.Request) http.Handl
 	redirectURL := r.PostFormValue("redirect-url")
 	useOnion := r.PostFormValue("onion") != "" && b.Store.HostOnion != ""
 
-	// redirect to existing invoice if it is younger than 15 minutes
-	lastInvoiceLock.Lock()
-	last, ok := lastInvoice[purchaseID+":"+paymentKey]
-	lastInvoiceLock.Unlock()
-	if ok && time.Now().Unix()-last.Time < 15*60 {
-		redir := last.CheckoutLink
-		if useOnion {
-			redir, _ = url.JoinPath(b.Store.HostOnion, "i", last.ID) // assemble onion path on our own
-		}
-		return http.RedirectHandler(redir, http.StatusSeeOther)
-	}
-
-	dueCents, err := b.Purchases.PurchaseDueCents(purchaseID, paymentKey)
-	if err != nil {
-		return b.ErrCreateInvoice(err)
-	}
-
-	invoiceRequest := &btcpay.InvoiceRequest{
-		Amount:   float64(dueCents) / 100.0,
-		Currency: "EUR",
-	}
-	invoiceRequest.DefaultLanguage = defaultLanguage
-	invoiceRequest.OrderID = purchaseID + ":" + paymentKey // reference
-	invoiceRequest.RedirectURL = absHost(r) + "/payment/btcpay/redirect"
-	invoice, err := b.Store.CreateInvoice(invoiceRequest)
-	if err != nil {
-		return b.ErrCreateInvoice(err)
-	}
-
 	http.SetCookie(w, &http.Cookie{
 		Name:     "payment-btcpay-redirect-url",
 		Value:    redirectURL,
@@ -147,18 +119,51 @@ func (b BTCPay) createInvoice(w http.ResponseWriter, r *http.Request) http.Handl
 		SameSite: http.SameSiteStrictMode,
 	})
 
-	now := time.Now().Unix()
-	lastInvoiceLock.Lock()
-	lastInvoice[purchaseID+":"+paymentKey] = createdInvoice{
-		ID:           invoice.ID,
-		Time:         now,
-		CheckoutLink: invoice.CheckoutLink,
-	}
-	lastInvoiceLock.Unlock()
+	// singleflight key should contain PurchaseDueCents arguments
+	invoiceID, err, _ := invoiceCreation.Do(purchaseID+":"+paymentKey, func() (any, error) {
 
-	redir := invoice.CheckoutLink
+		// use existing invoice if it is younger than 15 minutes
+		lastInvoiceLock.Lock()
+		last, ok := lastInvoice[purchaseID+":"+paymentKey]
+		lastInvoiceLock.Unlock()
+		if ok && time.Now().Unix()-last.Time < 15*60 {
+			return last.ID, nil
+		}
+
+		dueCents, err := b.Purchases.PurchaseDueCents(purchaseID, paymentKey)
+		if err != nil {
+			return "", err
+		}
+
+		invoiceRequest := &btcpay.InvoiceRequest{
+			Amount:   float64(dueCents) / 100.0,
+			Currency: "EUR",
+		}
+		invoiceRequest.DefaultLanguage = defaultLanguage
+		invoiceRequest.OrderID = purchaseID + ":" + paymentKey // reference
+		invoiceRequest.RedirectURL = absHost(r) + "/payment/btcpay/redirect"
+		invoice, err := b.Store.CreateInvoice(invoiceRequest)
+		if err != nil {
+			return "", err
+		}
+
+		now := time.Now().Unix()
+		lastInvoiceLock.Lock()
+		lastInvoice[purchaseID+":"+paymentKey] = createdInvoice{
+			ID:   invoice.ID,
+			Time: now,
+		}
+		lastInvoiceLock.Unlock()
+		return invoice.ID, nil
+	})
+	if err != nil {
+		return b.ErrCreateInvoice(err)
+	}
+
+	// check useOnion here, don't bind it into singleflight worker func
+	redir, _ := url.JoinPath(b.Store.Host, "i", invoiceID.(string))
 	if useOnion {
-		redir, _ = url.JoinPath(b.Store.HostOnion, "i", invoice.ID) // assemble onion path on our own
+		redir, _ = url.JoinPath(b.Store.HostOnion, "i", invoiceID.(string))
 	}
 	return http.RedirectHandler(redir, http.StatusSeeOther)
 }
